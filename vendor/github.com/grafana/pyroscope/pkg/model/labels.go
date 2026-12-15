@@ -13,6 +13,7 @@ import (
 	"github.com/cespare/xxhash/v2"
 	pmodel "github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
+	semconv "go.opentelemetry.io/otel/semconv/v1.27.0"
 
 	typesv1 "github.com/grafana/pyroscope/api/gen/proto/go/types/v1"
 	"github.com/grafana/pyroscope/pkg/util"
@@ -24,6 +25,7 @@ const (
 	LabelNameProfileType        = "__profile_type__"
 	LabelNameServiceNamePrivate = "__service_name__"
 	LabelNameDelta              = "__delta__"
+	LabelNameOTEL               = "__otel__"
 	LabelNameProfileName        = pmodel.MetricNameLabel
 	LabelNamePeriodType         = "__period_type__"
 	LabelNamePeriodUnit         = "__period_unit__"
@@ -34,13 +36,21 @@ const (
 	LabelNameServiceGitRef     = "service_git_ref"
 	LabelNameServiceName       = "service_name"
 	LabelNameServiceRepository = "service_repository"
+	LabelNameServiceRootPath   = "service_root_path"
 
 	LabelNameOrder     = "__order__"
 	LabelOrderEnforced = "enforced"
 
 	LabelNamePyroscopeSpy = "pyroscope_spy"
 
+	AttrProcessExecutableName = semconv.ProcessExecutableNameKey
+
+	AttrServiceName         = semconv.ServiceNameKey
+	AttrServiceNameFallback = "unknown_service"
+
 	labelSep = '\xfe'
+
+	ProfileNameOffCpu = "off_cpu" // todo better name?
 )
 
 // Labels is a sorted set of labels. Order has to be guaranteed upon
@@ -139,7 +149,7 @@ func (ls Labels) ToPrometheusLabels() labels.Labels {
 	for i, l := range ls {
 		res[i] = labels.Label{Name: l.Name, Value: l.Value}
 	}
-	return res
+	return labels.New(res...)
 }
 
 func (ls Labels) WithoutPrivateLabels() Labels {
@@ -207,6 +217,52 @@ func (ls Labels) Delete(name string) Labels {
 		}
 	}
 	return ls
+}
+
+func (ls Labels) Subtract(labels Labels) Labels {
+	var i, j, k int
+	for i < len(ls) && j < len(labels) {
+		cmp := CompareLabelPairs2(ls[i], labels[j])
+		switch {
+		case cmp == 0:
+			i++
+			j++
+		case cmp < 0:
+			if i != k {
+				ls[k] = ls[i]
+			}
+			k++
+			i++
+		default:
+			j++
+		}
+	}
+	for i < len(ls) {
+		if i != k {
+			ls[k] = ls[i]
+		}
+		k++
+		i++
+	}
+	return ls[:k]
+}
+
+func (ls Labels) Intersect(labels Labels) Labels {
+	var i, j, k int
+	for i < len(ls) && j < len(labels) {
+		cmp := CompareLabelPairs2(ls[i], labels[j])
+		if cmp == 0 {
+			ls[k] = ls[i]
+			k++
+			i++
+			j++
+		} else if cmp < 0 {
+			i++
+		} else {
+			j++
+		}
+	}
+	return ls[:k]
 }
 
 // InsertSorted adds the given label to the set of labels.
@@ -312,7 +368,7 @@ func LabelsFromStrings(ss ...string) Labels {
 
 // CompareLabelPairs compares the two label sets.
 // The result will be 0 if a==b, <0 if a < b, and >0 if a > b.
-func CompareLabelPairs(a []*typesv1.LabelPair, b []*typesv1.LabelPair) int {
+func CompareLabelPairs(a, b []*typesv1.LabelPair) int {
 	l := len(a)
 	if len(b) < l {
 		l = len(b)
@@ -334,6 +390,24 @@ func CompareLabelPairs(a []*typesv1.LabelPair, b []*typesv1.LabelPair) int {
 	}
 	// If all labels so far were in common, the set with fewer labels comes first.
 	return len(a) - len(b)
+}
+
+func CompareLabels(a, b *typesv1.Labels) int {
+	return CompareLabelPairs(a.Labels, b.Labels)
+}
+
+func CompareLabelPairs2(a, b *typesv1.LabelPair) int {
+	if a.Name < b.Name {
+		return -1
+	} else if a.Name > b.Name {
+		return 1
+	}
+	if a.Value < b.Value {
+		return -1
+	} else if a.Value > b.Value {
+		return 1
+	}
+	return 0
 }
 
 // LabelsBuilder allows modifying Labels.
@@ -495,6 +569,7 @@ type ServiceVersion struct {
 	Repository string `json:"repository,omitempty"`
 	GitRef     string `json:"git_ref,omitempty"`
 	BuildID    string `json:"build_id,omitempty"`
+	RootPath   string `json:"root_path,omitempty"`
 }
 
 // ServiceVersionFromLabels Attempts to extract a service version from the given labels.
@@ -502,8 +577,10 @@ type ServiceVersion struct {
 func ServiceVersionFromLabels(lbls Labels) (ServiceVersion, bool) {
 	repo := lbls.Get(LabelNameServiceRepository)
 	gitref := lbls.Get(LabelNameServiceGitRef)
+	rootPath := lbls.Get(LabelNameServiceRootPath)
 	return ServiceVersion{
 		Repository: repo,
 		GitRef:     gitref,
-	}, repo != "" || gitref != ""
+		RootPath:   rootPath,
+	}, repo != "" || gitref != "" || rootPath != ""
 }

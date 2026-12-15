@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
-	"sync"
+
+	profilev1 "github.com/grafana/pyroscope/api/gen/proto/go/google/v1"
 
 	dvarint "github.com/dennwc/varint"
 	"github.com/xlab/treeprint"
@@ -41,9 +43,9 @@ func (t *Tree) String() string {
 			remaining = remaining[1:]
 			for _, n := range current.nodes {
 				if len(n.children) > 0 {
-					remaining = append(remaining, &branch{nodes: n.children, Tree: current.Tree.AddBranch(fmt.Sprintf("%s: self %d total %d", n.name, n.self, n.total))})
+					remaining = append(remaining, &branch{nodes: n.children, Tree: current.AddBranch(fmt.Sprintf("%s: self %d total %d", n.name, n.self, n.total))})
 				} else {
-					current.Tree.AddNode(fmt.Sprintf("%s: self %d total %d", n.name, n.self, n.total))
+					current.AddNode(fmt.Sprintf("%s: self %d total %d", n.name, n.self, n.total))
 				}
 			}
 		}
@@ -332,10 +334,10 @@ func (t *Tree) MarshalTruncate(w io.Writer, maxNodes int64) (err error) {
 	for len(nodes) > 0 {
 		last := len(nodes) - 1
 		n, nodes = nodes[last], nodes[:last]
-		if _, _ = vw.Write(w, uint64(len(n.name))); err != nil {
+		if _, err = vw.Write(w, uint64(len(n.name))); err != nil {
 			return err
 		}
-		if _, _ = w.Write(unsafeStringBytes(n.name)); err != nil {
+		if _, err = w.Write(unsafeStringBytes(n.name)); err != nil {
 			return err
 		}
 		if _, err = vw.Write(w, uint64(n.self)); err != nil {
@@ -374,6 +376,17 @@ func (t *Tree) MarshalTruncate(w io.Writer, maxNodes int64) (err error) {
 var errMalformedTreeBytes = fmt.Errorf("malformed tree bytes")
 
 const estimateBytesPerNode = 16 // Chosen empirically.
+
+func MustUnmarshalTree(b []byte) *Tree {
+	if len(b) == 0 {
+		return new(Tree)
+	}
+	t, err := UnmarshalTree(b)
+	if err != nil {
+		panic(err)
+	}
+	return t
+}
 
 func UnmarshalTree(b []byte) (*Tree, error) {
 	t := new(Tree)
@@ -433,40 +446,50 @@ func UnmarshalTree(b []byte) (*Tree, error) {
 	return t, nil
 }
 
-type TreeMerger struct {
-	mu sync.Mutex
-	t  *Tree
+// TreeFromBackendProfile is a wrapper...
+func TreeFromBackendProfile(profile *profilev1.Profile, maxNodes int64) ([]byte, error) {
+	return TreeFromBackendProfileSampleType(profile, maxNodes, 0)
 }
 
-func NewTreeMerger() *TreeMerger {
-	return new(TreeMerger)
-}
+// TreeFromBackendProfileSampleType converts a pprof profile to a tree format with maxNodes limit
+func TreeFromBackendProfileSampleType(profile *profilev1.Profile, maxNodes int64, sampleType int) ([]byte, error) {
+	t := NewStacktraceTree(int(maxNodes * 2))
+	stack := make([]int32, 0, 64)
+	m := make(map[uint64]int32)
 
-func (m *TreeMerger) MergeTree(t *Tree) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.t != nil {
-		m.t.Merge(t)
-	} else {
-		m.t = t
+	for i := range profile.Sample {
+		stack = stack[:0]
+		for j := range profile.Sample[i].LocationId {
+			locIdx := int(profile.Sample[i].LocationId[j]) - 1
+			if locIdx < 0 || len(profile.Location) <= locIdx {
+				return nil, fmt.Errorf("invalid location ID %d in sample %d", profile.Sample[i].LocationId[j], i)
+			}
+
+			loc := profile.Location[locIdx]
+			if len(loc.Line) > 0 {
+				for l := range loc.Line {
+					stack = append(stack, int32(profile.Function[loc.Line[l].FunctionId-1].Name))
+				}
+				continue
+			}
+			addr, ok := m[loc.Address]
+			if !ok {
+				addr = int32(len(profile.StringTable))
+				profile.StringTable = append(profile.StringTable, strconv.FormatInt(int64(loc.Address), 16))
+				m[loc.Address] = addr
+			}
+			stack = append(stack, addr)
+		}
+
+		if sampleType < 0 || sampleType >= len(profile.Sample[i].Value) {
+			return nil, fmt.Errorf("invalid sampleType index %d for sample %d (len=%d)", sampleType, i, len(profile.Sample[i].Value))
+		}
+
+		t.Insert(stack, profile.Sample[i].Value[sampleType])
 	}
-}
 
-func (m *TreeMerger) MergeTreeBytes(b []byte) error {
-	// TODO(kolesnikovae): Ideally, we should not have
-	// the intermediate tree t but update m.t reading
-	// raw bytes b directly.
-	t, err := UnmarshalTree(b)
-	if err != nil {
-		return err
-	}
-	m.MergeTree(t)
-	return nil
-}
-
-func (m *TreeMerger) Tree() *Tree {
-	if m.t == nil {
-		return new(Tree)
-	}
-	return m.t
+	b := bytes.NewBuffer(nil)
+	b.Grow(100 << 10)
+	t.Bytes(b, maxNodes, profile.StringTable)
+	return b.Bytes(), nil
 }
